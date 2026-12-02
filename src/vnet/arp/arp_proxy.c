@@ -14,6 +14,9 @@ typedef struct
   ip4_address_t lo_addr;
   ip4_address_t hi_addr;
   u32 fib_index;
+  /* mighty_lb: answered only on this interface; ~0 = on every
+   * proxy-arp interface (VPP's own behaviour) */
+  u32 sw_if_index;
 } ethernet_proxy_arp_t;
 
 typedef struct arp_proxy_main_t_
@@ -77,7 +80,7 @@ arp_proxy_enable (u32 sw_if_index)
 static int
 vnet_proxy_arp_add_del (const ip4_address_t * lo_addr,
 			const ip4_address_t * hi_addr,
-			u32 fib_index, int is_del)
+			u32 fib_index, u32 sw_if_index, int is_del)
 {
   arp_proxy_main_t *am = &arp_proxy_main;
   ethernet_proxy_arp_t *pa;
@@ -86,7 +89,8 @@ vnet_proxy_arp_add_del (const ip4_address_t * lo_addr,
   vec_foreach (pa, am->proxy_arps)
   {
     if (pa->lo_addr.as_u32 == lo_addr->as_u32 &&
-	pa->hi_addr.as_u32 == hi_addr->as_u32 && pa->fib_index == fib_index)
+	pa->hi_addr.as_u32 == hi_addr->as_u32 && pa->fib_index == fib_index &&
+	pa->sw_if_index == sw_if_index)
       {
 	found_at_index = pa - am->proxy_arps;
 	break;
@@ -109,6 +113,7 @@ vnet_proxy_arp_add_del (const ip4_address_t * lo_addr,
   pa->lo_addr.as_u32 = lo_addr->as_u32;
   pa->hi_addr.as_u32 = hi_addr->as_u32;
   pa->fib_index = fib_index;
+  pa->sw_if_index = sw_if_index;
   return 0;
 }
 
@@ -116,14 +121,14 @@ int
 arp_proxy_add (u32 fib_index,
 	       const ip4_address_t * lo, const ip4_address_t * hi)
 {
-  return (vnet_proxy_arp_add_del (lo, hi, fib_index, 0));
+  return (vnet_proxy_arp_add_del (lo, hi, fib_index, ~0, 0));
 }
 
 int
 arp_proxy_del (u32 fib_index,
 	       const ip4_address_t * lo, const ip4_address_t * hi)
 {
-  return (vnet_proxy_arp_add_del (lo, hi, fib_index, 1));
+  return (vnet_proxy_arp_add_del (lo, hi, fib_index, ~0, 1));
 }
 
 void
@@ -179,15 +184,19 @@ static clib_error_t *
 set_arp_proxy (vlib_main_t * vm,
 	       unformat_input_t * input, vlib_cli_command_t * cmd)
 {
+  vnet_main_t *vnm = vnet_get_main ();
   ip4_address_t start = {.as_u32 = ~0 }, end =
   {
   .as_u32 = ~0};
-  u32 fib_index, table_id = 0;
+  u32 fib_index, table_id = 0, sw_if_index = ~0;
   int add = 1;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
       if (unformat (input, "table-id %d", &table_id))
+	;
+      else if (unformat (input, "interface %U", unformat_vnet_sw_interface,
+			 vnm, &sw_if_index))
 	;
       else if (unformat (input, "start %U", unformat_ip4_address, &start))
 	;
@@ -204,10 +213,8 @@ set_arp_proxy (vlib_main_t * vm,
   if (~0 == fib_index)
     return (clib_error_return (0, "no such table: %d", table_id));
 
-  if (add)
-    arp_proxy_add (fib_index, &start, &end);
-  else
-    arp_proxy_del (fib_index, &start, &end);
+  if (vnet_proxy_arp_add_del (&start, &end, fib_index, sw_if_index, !add))
+    return (clib_error_return (0, "no such proxy arp range"));
 
   return (NULL);
 }
@@ -241,7 +248,7 @@ VLIB_CLI_COMMAND (set_int_proxy_enable_command, static) = {
 VLIB_CLI_COMMAND (set_arp_proxy_command, static) = {
   .path = "set arp proxy",
   .short_help = "set arp proxy [del] table-id <table-id> start "
-		"<start-address> end <end-addres>",
+		"<start-address> end <end-addres> [interface <intfc>]",
   .function = set_arp_proxy,
 };
 
@@ -334,7 +341,8 @@ arp_proxy (vlib_main_t * vm, vlib_node_runtime_t * node, vlib_frame_t * frame)
 
 		/* an ARP request hit in the proxy-arp table? */
 		if ((this_addr >= lo_addr && this_addr <= hi_addr) &&
-		    (fib_index0 == pa->fib_index))
+		    (fib_index0 == pa->fib_index) &&
+		    (pa->sw_if_index == ~0 || pa->sw_if_index == sw_if_index0))
 		  {
 		    proxy_src.as_u32 =
 		      arp0->ip4_over_ethernet[1].ip4.data_u32;
@@ -397,10 +405,16 @@ show_ip4_arp (vlib_main_t * vm,
       vlib_cli_output (vm, "Proxy arps enabled for:");
       vec_foreach (pa, am->proxy_arps)
       {
-	vlib_cli_output (vm, "Fib_index %d   %U - %U ",
-			 pa->fib_index,
-			 format_ip4_address, &pa->lo_addr,
-			 format_ip4_address, &pa->hi_addr);
+	if (pa->sw_if_index == ~0)
+	  vlib_cli_output (vm, "Fib_index %d   %U - %U ", pa->fib_index,
+			   format_ip4_address, &pa->lo_addr,
+			   format_ip4_address, &pa->hi_addr);
+	else
+	  vlib_cli_output (vm, "Fib_index %d   %U - %U %U", pa->fib_index,
+			   format_ip4_address, &pa->lo_addr,
+			   format_ip4_address, &pa->hi_addr,
+			   format_vnet_sw_if_index_name, vnet_get_main (),
+			   pa->sw_if_index);
       }
     }
 
