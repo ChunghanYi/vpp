@@ -1,3 +1,5 @@
+export FORCE_SUBDIR_LIBBPF=1
+
 $ make build
 $ make pkg-deb
 
