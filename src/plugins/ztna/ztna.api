@@ -1,0 +1,244 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/*
+ * ztna.api — mighty_connect ZTNA engine for VPP mode: decides which VPN
+ * devices may connect to each other (docs/ztna_redesign_proposal.md 4.2 -
+ * 4.7). virtserver (cmd/ztna_vpp.go) fills the tables from its policy
+ * compiler (virtserver/access/compiler.go), the same tables tc_ztna has in
+ * kernel mode (ebpf/tc_ztna/kern/tc_ztna.c).
+ *
+ * Table updates carry many rows each: virtserver loads every device when
+ * VPP starts. Addresses are IPv4, ports and numbers in network byte order
+ * as usual for this API.
+ */
+
+option version = "1.0.0";
+import "vnet/interface_types.api";
+import "vnet/ip/ip_types.api";
+
+/** \brief Turn the engine on or off on an interface (wg0): the ingress
+    node judges, the egress node records the box's own connections.
+*/
+autoreply define ztna_enable_disable {
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool enable;
+};
+
+/** \brief Settings
+    @param allow_all - ZTNA is switched off: let everything through
+    @param log_denied - keep blocked packets in the log
+    @param provision_port - TCP port of the box for auto-connect
+    @param signal_port - TCP port of the box for Direct Connect signaling
+*/
+autoreply define ztna_set_config {
+  u32 client_index;
+  u32 context;
+  bool allow_all;
+  bool log_denied;
+  u16 provision_port;
+  u16 signal_port;
+};
+
+/** \brief Replace the box's own wg0 addresses */
+autoreply define ztna_set_box_ips {
+  u32 client_index;
+  u32 context;
+  u8 count;
+  vl_api_ip4_address_t ips[count];
+};
+
+/** \brief Empty every policy table (devices, pairs, group pairs, services,
+    ranges) before they are filled again. Open flows stay: raise the
+    version after the tables are filled, so they are judged again.
+*/
+autoreply define ztna_flush_tables {
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief Raise the policy version: open flows are judged again on their
+    next packet. Sent after a change that revokes a permission.
+*/
+define ztna_bump_version {
+  u32 client_index;
+  u32 context;
+};
+
+define ztna_bump_version_reply {
+  u32 context;
+  i32 retval;
+  u32 version;
+};
+
+typedef ztna_device {
+  vl_api_ip4_address_t ip;
+  u16 group;
+  bool disabled;
+};
+
+/** \brief Add (or change) or delete devices. Delete needs only ip. */
+autoreply define ztna_devices_update {
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 count;
+  vl_api_ztna_device_t devices[count];
+};
+
+/** \brief An individual rule for a pair of devices. Rule 0 blocks the pair
+    (the other way of a one-way rule); it replaces the group rule too.
+*/
+typedef ztna_pair {
+  vl_api_ip4_address_t src;
+  vl_api_ip4_address_t dst;
+  u16 rule;
+};
+
+autoreply define ztna_pairs_update {
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 count;
+  vl_api_ztna_pair_t pairs[count];
+};
+
+typedef ztna_group_pair {
+  u16 src;
+  u16 dst;
+  u16 rule;
+};
+
+autoreply define ztna_group_pairs_update {
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 count;
+  vl_api_ztna_group_pair_t pairs[count];
+};
+
+/** \brief A service of a rule. proto 0 is any protocol, port 0 any port. */
+typedef ztna_service {
+  u16 rule;
+  u8 proto;
+  u16 port;
+};
+
+autoreply define ztna_services_update {
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 count;
+  vl_api_ztna_service_t services[count];
+};
+
+typedef ztna_port_range {
+  u16 start;
+  u16 end;
+};
+
+/** \brief The port ranges of a rule for a protocol: up to 16, the first
+    count of ranges are used. Delete needs only rule and proto.
+*/
+typedef ztna_ranges {
+  u16 rule;
+  u8 proto;
+  u8 count;
+  vl_api_ztna_port_range_t ranges[16];
+};
+
+autoreply define ztna_ranges_update {
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 count;
+  vl_api_ztna_ranges_t rows[count];
+};
+
+/** \brief State and counters
+    @param count_flows - also count the open flows and fragments: this walks
+           a large table while packets wait, so a page that polls leaves it
+           out (the counts are then 0)
+    @param verdicts - packets per verdict: allowed_policy, allowed_flow,
+           allowed_box, denied_device, denied_disabled, denied_rule,
+           denied_one_way, denied_service, denied_packet
+*/
+define ztna_get_status {
+  u32 client_index;
+  u32 context;
+  bool count_flows;
+};
+
+define ztna_get_status_reply {
+  u32 context;
+  i32 retval;
+  bool enabled;
+  vl_api_interface_index_t sw_if_index;
+  bool allow_all;
+  bool log_denied;
+  u16 provision_port;
+  u16 signal_port;
+  u32 version;
+  u32 devices;
+  u32 pairs;
+  u32 group_pairs;
+  u32 services;
+  u32 ranges;
+  u32 flows;
+  u32 fragments;
+  u64 verdicts[9];
+};
+
+typedef ztna_denied {
+  vl_api_ip4_address_t src;
+  vl_api_ip4_address_t dst;
+  u16 sport;
+  u16 dport;
+  u8 proto;
+  u8 verdict;
+  u16 rule;
+};
+
+/** \brief Blocked packets logged after since (a sequence number; start
+    with 0). next is the sequence number to ask for next time; when more
+    were blocked than the log keeps, the oldest are lost.
+*/
+define ztna_get_denied {
+  u32 client_index;
+  u32 context;
+  u64 since;
+};
+
+define ztna_get_denied_reply {
+  u32 context;
+  i32 retval;
+  u64 next;
+  u32 count;
+  vl_api_ztna_denied_t entries[count];
+};
+
+/** \brief Judge a new connection from src to dst without looking at open
+    flows (tests): the verdict and the rule that decided.
+*/
+define ztna_judge {
+  u32 client_index;
+  u32 context;
+  vl_api_ip4_address_t src;
+  vl_api_ip4_address_t dst;
+  u8 proto;
+  u16 port;
+};
+
+define ztna_judge_reply {
+  u32 context;
+  i32 retval;
+  u8 verdict;
+  u16 rule;
+};
+
+/** \brief Forget every open flow and fragment (tests) */
+autoreply define ztna_flows_clear {
+  u32 client_index;
+  u32 context;
+};
