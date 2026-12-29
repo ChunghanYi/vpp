@@ -47,6 +47,17 @@ ztna_init (vlib_main_t *vm)
 			 ZTNA_BUCKETS (ZTNA_MAX_FRAGMENTS), ZTNA_MEMORY (ZTNA_MAX_FRAGMENTS));
 
   vec_validate_aligned (zm->counters, tm->n_vlib_mains - 1, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (zm->behavior, tm->n_vlib_mains - 1, CLIB_CACHE_LINE_BYTES);
+  for (u32 t = 0; t < tm->n_vlib_mains; t++)
+    {
+      ztna_behavior_t *b = &zm->behavior[t];
+      uword size = ZTNA_TARGET_SLOTS * sizeof (ztna_target_t);
+      b->targets = clib_mem_alloc_aligned (size, CLIB_CACHE_LINE_BYTES);
+      clib_memset (b->targets, 0, size);
+      /* Only registered devices are counted: at most ZTNA_MAX_DEVICES rows. */
+      clib_bihash_init_8_8 (&b->refused, "ztna refused targets",
+			    ZTNA_BUCKETS (ZTNA_MAX_DEVICES), ZTNA_MEMORY (ZTNA_MAX_DEVICES));
+    }
   return 0;
 }
 

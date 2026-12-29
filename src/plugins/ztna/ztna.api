@@ -12,7 +12,7 @@
  * as usual for this API.
  */
 
-option version = "1.0.0";
+option version = "1.1.0";
 import "vnet/interface_types.api";
 import "vnet/ip/ip_types.api";
 
@@ -235,6 +235,21 @@ define ztna_judge_reply {
   i32 retval;
   u8 verdict;
   u16 rule;
+};
+
+/** \brief Device Behavior: for each device, how many targets (address,
+    protocol, port) it was refused by a rule so far, a target counted once a
+    minute. The numbers only grow until VPP restarts.
+*/
+define ztna_refused_dump {
+  u32 client_index;
+  u32 context;
+};
+
+define ztna_refused_details {
+  u32 context;
+  vl_api_ip4_address_t src;
+  u64 targets;
 };
 
 /** \brief Forget every open flow and fragment (tests) */

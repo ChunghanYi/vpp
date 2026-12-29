@@ -357,6 +357,51 @@ vl_api_ztna_judge_t_handler (vl_api_ztna_judge_t *mp)
 		}));
 }
 
+static int
+ztna_collect_refused (clib_bihash_kv_8_8_t *kv, void *arg)
+{
+  clib_bihash_kv_8_8_t **rows = arg;
+  vec_add1 (*rows, *kv);
+  return BIHASH_WALK_CONTINUE;
+}
+
+static int
+ztna_kv_cmp (void *a, void *b)
+{
+  u64 x = ((clib_bihash_kv_8_8_t *) a)->key, y = ((clib_bihash_kv_8_8_t *) b)->key;
+  return x < y ? -1 : x > y;
+}
+
+/* Each worker counts its own; the sum goes out per device. */
+static void
+vl_api_ztna_refused_dump_t_handler (vl_api_ztna_refused_dump_t *mp)
+{
+  ztna_main_t *zm = &ztna_main;
+  vl_api_ztna_refused_details_t *rmp;
+  vl_api_registration_t *reg = vl_api_client_index_to_registration (mp->client_index);
+  clib_bihash_kv_8_8_t *rows = 0;
+  u32 context = mp->context, i;
+
+  if (!reg)
+    return;
+  vec_foreach_index (i, zm->behavior)
+    clib_bihash_foreach_key_value_pair_8_8 (&zm->behavior[i].refused, ztna_collect_refused,
+					    &rows);
+  vec_sort_with_function (rows, ztna_kv_cmp);
+  for (i = 0; i < vec_len (rows);)
+    {
+      u32 src = (u32) rows[i].key;
+      u64 n = 0;
+      for (; i < vec_len (rows) && (u32) rows[i].key == src; i++)
+	n += rows[i].value;
+      REPLY_MACRO_DETAILS4 (VL_API_ZTNA_REFUSED_DETAILS, reg, context, ({
+			      clib_memcpy_fast (rmp->src, &src, sizeof (src));
+			      rmp->targets = clib_host_to_net_u64 (n);
+			    }));
+    }
+  vec_free (rows);
+}
+
 static void
 vl_api_ztna_flows_clear_t_handler (vl_api_ztna_flows_clear_t *mp)
 {

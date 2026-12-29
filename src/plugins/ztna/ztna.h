@@ -50,6 +50,12 @@
 #define ZTNA_LOG_RING	  4096 /* blocked packets kept for virtserver */
 #define ZTNA_LOG_PER_READ 256
 
+/* Device Behavior (virtserver cmd/device_behavior.go): each device counts the
+ * different targets (address, protocol, port) it was refused, a target once
+ * per ZTNA_TARGET_WINDOW seconds. tc_ztna has the same constants. */
+#define ZTNA_TARGET_SLOTS  65536 /* per worker, two ways a slot */
+#define ZTNA_TARGET_WINDOW 60
+
 /* The verdicts, which are also the counters' indexes: tc_ztna's enum
  * verdict and ebpfmgr's ztnaVerdictNames. */
 typedef enum
@@ -88,6 +94,25 @@ typedef struct
   u8 verdict;
   u16 rule;
 } ztna_event_t;
+
+/* A refused target a worker remembers. port_proto has ZTNA_TARGET_USED set
+ * once the slot holds one. */
+#define ZTNA_TARGET_USED (1U << 31)
+
+typedef struct
+{
+  u64 ips; /* src << 32 | dst */
+  u32 port_proto;
+  u32 seen;
+} ztna_target_t;
+
+/* A worker's Device Behavior counts: written only by the worker. */
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  ztna_target_t *targets;     /* ZTNA_TARGET_SLOTS */
+  clib_bihash_8_8_t refused; /* source -> targets refused so far */
+} ztna_behavior_t;
 
 /*
  * A flow row's value: when it was last seen (whole seconds of
@@ -156,6 +181,9 @@ typedef struct
 
   /* counters[thread_index][verdict] */
   u64 (*counters)[ZTNA_VERDICTS];
+
+  /* Device Behavior counts, one per thread. */
+  ztna_behavior_t *behavior;
 
   /* Blocked packets: a ring the workers write without locks. */
   ztna_event_t log[ZTNA_LOG_RING];

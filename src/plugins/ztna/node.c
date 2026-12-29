@@ -13,6 +13,7 @@
 #include <vnet/ip/icmp46_packet.h>
 #include <vnet/tcp/tcp_packet.h>
 #include <vnet/udp/udp_packet.h>
+#include <vppinfra/xxhash.h>
 #include <ztna/ztna.h>
 
 #define IP_FRAG_MF     0x2000
@@ -285,6 +286,47 @@ ztna_log_denied (ztna_main_t *zm, const ztna_packet_t *p, ztna_verdict_t verdict
   e->seq = seq;
 }
 
+/*
+ * ztna_note_refused counts, for Device Behavior, a connection the source was
+ * refused by a rule. A target counts once per ZTNA_TARGET_WINDOW: a program
+ * that retries one refused connection is not taken for a scan. Only refused
+ * packets come here, so allowed traffic does not pay for it.
+ */
+static_always_inline void
+ztna_note_refused (ztna_main_t *zm, u32 thread_index, const ztna_packet_t *p, u32 now)
+{
+  ztna_behavior_t *b = &zm->behavior[thread_index];
+  u16 port = p->proto == IP_PROTOCOL_ICMP ? 0 : p->dport;
+  u64 ips = ((u64) p->src << 32) | p->dst;
+  u32 port_proto = ZTNA_TARGET_USED | ((u32) port << 8) | p->proto;
+  u32 slot = (clib_xxhash (ips ^ ((u64) port_proto << 13)) & (ZTNA_TARGET_SLOTS / 2 - 1)) * 2;
+  ztna_target_t *t = b->targets + slot, *use = t;
+
+  for (int w = 0; w < 2; w++)
+    {
+      if (t[w].ips == ips && t[w].port_proto == port_proto)
+	{
+	  if (now - t[w].seen < ZTNA_TARGET_WINDOW)
+	    return;
+	  use = &t[w];
+	  goto count;
+	}
+    }
+  /* A free way, or the one seen longer ago. */
+  if (!(t[0].port_proto & ZTNA_TARGET_USED))
+    use = &t[0];
+  else if (!(t[1].port_proto & ZTNA_TARGET_USED) || now - t[1].seen > now - t[0].seen)
+    use = &t[1];
+  use->ips = ips;
+  use->port_proto = port_proto;
+
+count:
+  use->seen = now;
+  clib_bihash_kv_8_8_t kv = { .key = p->src }, out;
+  kv.value = clib_bihash_search_8_8 (&b->refused, &kv, &out) ? 1 : out.value + 1;
+  clib_bihash_add_del_8_8 (&b->refused, &kv, 1);
+}
+
 typedef enum
 {
   ZTNA_NEXT_DROP,
@@ -361,6 +403,10 @@ VLIB_NODE_FN (ztna_ip4_in_node)
 	      b[0]->error = node->errors[ZTNA_ERROR_DENIED];
 	      if (zm->log_denied)
 		ztna_log_denied (zm, &p, verdict, rule);
+	      /* Device Behavior: refused by a rule, opening a connection. */
+	      if (verdict >= ZTNA_DENIED_RULE && verdict <= ZTNA_DENIED_SERVICE && p.opens &&
+		  (p.proto != IP_PROTOCOL_ICMP || p.echo))
+		ztna_note_refused (zm, vm->thread_index, &p, now);
 	    }
 	  if (PREDICT_FALSE (b[0]->flags & VLIB_BUFFER_IS_TRACED))
 	    {
