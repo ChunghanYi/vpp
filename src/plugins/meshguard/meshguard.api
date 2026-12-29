@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/*
+ * meshguard.api — mighty_connect Smart Guard for VPP mode: the rate limiter
+ * and the WireGuard handshake protection of the physical ports, as xdp_fw
+ * does them in kernel mode (ebpf/xdp_fw/kern/xdp_fw.c). virtserver
+ * (cmd/meshguard_vpp.go) is its only user. Ports and numbers are in network
+ * byte order as usual for this API.
+ */
+
+option version = "1.0.0";
+import "vnet/interface_types.api";
+import "vnet/ip/ip_types.api";
+
+/** \brief Turn Smart Guard on or off on a physical port. */
+autoreply define meshguard_enable_disable {
+  u32 client_index;
+  u32 context;
+  vl_api_interface_index_t sw_if_index;
+  bool enable;
+};
+
+/** \brief The settings. A number of 0 takes the default.
+    @param rate_enabled - Rate Limiter on
+    @param rate_pps - packets per second a source may send
+    @param burst - packets a source may send at once above the rate
+    @param block_secs - seconds a source over the rate stays blocked
+    @param wg_enabled - WireGuard Handshake Protection on
+    @param wg_port - the WireGuard listen port
+    @param wg_rate_pps - handshake initiations per second a source may send
+    @param wg_block_secs - seconds a source over it stays blocked from wg_port
+    @param werp_port - the WERP relay port (its data is not rate-limited)
+*/
+autoreply define meshguard_set_config {
+  u32 client_index;
+  u32 context;
+  bool rate_enabled;
+  u32 rate_pps;
+  u32 burst;
+  u32 block_secs;
+  bool wg_enabled;
+  u16 wg_port;
+  u32 wg_rate_pps;
+  u32 wg_block_secs;
+  u16 werp_port;
+};
+
+/** \brief The state and the counters.
+    @param counters - packets: arrived (before the ACL), passed,
+           rate_limited, blocked, wg_passed, wg_rate_limited, wg_blocked
+*/
+define meshguard_get_status {
+  u32 client_index;
+  u32 context;
+};
+
+define meshguard_get_status_reply {
+  u32 context;
+  i32 retval;
+  u32 n_interfaces;
+  vl_api_interface_index_t interfaces[32];
+  bool rate_enabled;
+  u32 rate_pps;
+  u32 burst;
+  u32 block_secs;
+  bool wg_enabled;
+  u16 wg_port;
+  u32 wg_rate_pps;
+  u32 wg_block_secs;
+  u16 werp_port;
+  u32 blocked_rate;
+  u32 blocked_handshake;
+  u64 counters[7];
+};
+
+/** \brief The blocked sources.
+    @param which - 0: by the rate limiter, 1: by the handshake protection
+*/
+define meshguard_blocked_dump {
+  u32 client_index;
+  u32 context;
+  u8 which;
+};
+
+/** \brief A blocked source and the seconds it stays blocked. */
+define meshguard_blocked_details {
+  u32 context;
+  u8 which;
+  vl_api_ip4_address_t src;
+  u32 remaining_secs;
+};
+
+/** \brief Unblock every source.
+    @param which - 0: the rate limiter's, 1: the handshake protection's,
+           255: both
+*/
+autoreply define meshguard_flush {
+  u32 client_index;
+  u32 context;
+  u8 which;
+};
