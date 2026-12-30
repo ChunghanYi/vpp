@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 /*
- * meshguard.api — mighty_connect Smart Guard for VPP mode: the rate limiter
- * and the WireGuard handshake protection of the physical ports, as xdp_fw
- * does them in kernel mode (ebpf/xdp_fw/kern/xdp_fw.c). virtserver
+ * meshguard.api — mighty_connect Smart Guard for VPP mode: the rate limiter,
+ * the WireGuard handshake protection and SYN Guard of the physical ports,
+ * as xdp_fw does them in kernel mode (ebpf/xdp_fw/kern/xdp_fw.c). virtserver
  * (cmd/meshguard_vpp.go) is its only user. Ports and numbers are in network
  * byte order as usual for this API.
  */
 
-option version = "1.0.0";
+option version = "1.1.0";
 import "vnet/interface_types.api";
 import "vnet/ip/ip_types.api";
 
@@ -98,4 +98,56 @@ autoreply define meshguard_flush {
   u32 client_index;
   u32 context;
   u8 which;
+};
+
+/** \brief SYN Guard's settings.
+    @param rate - SYN per second to the guarded address and port, all
+           workers together, above which the guard engages; 0 turns it off
+    @param target - the WireGuard endpoint address
+    @param provision_port - the provision (auto-connect) TCP port
+*/
+autoreply define meshguard_syn_guard_set {
+  u32 client_index;
+  u32 context;
+  u32 rate;
+  vl_api_ip4_address_t target;
+  u16 provision_port;
+};
+
+/** \brief The workers SYN Guard's rate is split over: those polling the
+    ports' rx queues (every worker until set).
+*/
+autoreply define meshguard_syn_guard_share {
+  u32 client_index;
+  u32 context;
+  u32 n_workers;
+};
+
+/** \brief SYN Guard's state.
+    @param active - a worker's guard is engaged
+    @param engaged - times the workers engaged their guard
+    @param counters - SYNs passed (not engaged), passed for a connected
+           peer, passed for a verified source, challenged, verified,
+           RSTs matching no challenge, SYNs from a source that cannot answer
+    @param peers - connected peers (refreshed every 10 seconds)
+    @param verified - verified sources (likewise)
+*/
+define meshguard_syn_guard_get {
+  u32 client_index;
+  u32 context;
+};
+
+define meshguard_syn_guard_get_reply {
+  u32 context;
+  i32 retval;
+  u32 rate;
+  vl_api_ip4_address_t target;
+  u16 provision_port;
+  u32 n_workers;
+  bool cookie_key_ready;
+  bool active;
+  u64 engaged;
+  u64 counters[7];
+  u32 peers;
+  u32 verified;
 };

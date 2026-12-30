@@ -139,6 +139,62 @@ vl_api_meshguard_flush_t_handler (vl_api_meshguard_flush_t *mp)
   REPLY_MACRO (VL_API_MESHGUARD_FLUSH_REPLY);
 }
 
+static void
+vl_api_meshguard_syn_guard_set_t_handler (vl_api_meshguard_syn_guard_set_t *mp)
+{
+  meshguard_main_t *mm = &meshguard_main;
+  vl_api_meshguard_syn_guard_set_reply_t *rmp;
+  int rv = 0;
+
+  mm->sg_cpu_rate = 0; /* off while it changes */
+  mm->sg_rate = ntohl (mp->rate);
+  clib_memcpy_fast (&mm->sg_target, mp->target, sizeof (mm->sg_target));
+  mm->provision_port = meshguard_or (ntohs (mp->provision_port), MESHGUARD_DEFAULT_PROVISION_PORT);
+  meshguard_sg_apply ();
+  REPLY_MACRO (VL_API_MESHGUARD_SYN_GUARD_SET_REPLY);
+}
+
+static void
+vl_api_meshguard_syn_guard_share_t_handler (vl_api_meshguard_syn_guard_share_t *mp)
+{
+  meshguard_main_t *mm = &meshguard_main;
+  vl_api_meshguard_syn_guard_share_reply_t *rmp;
+  int rv = 0;
+  u32 n = ntohl (mp->n_workers);
+
+  if (n < 1 || n > clib_max (vlib_num_workers (), 1))
+    rv = VNET_API_ERROR_INVALID_VALUE;
+  else
+    {
+      mm->sg_n_share = n;
+      meshguard_sg_apply ();
+    }
+  REPLY_MACRO (VL_API_MESHGUARD_SYN_GUARD_SHARE_REPLY);
+}
+
+static void
+vl_api_meshguard_syn_guard_get_t_handler (vl_api_meshguard_syn_guard_get_t *mp)
+{
+  meshguard_main_t *mm = &meshguard_main;
+  vl_api_meshguard_syn_guard_get_reply_t *rmp;
+  int rv = 0;
+
+  REPLY_MACRO2 (VL_API_MESHGUARD_SYN_GUARD_GET_REPLY, ({
+		  u64 engaged;
+		  rmp->active = meshguard_sg_active (&engaged);
+		  rmp->engaged = clib_host_to_net_u64 (engaged);
+		  rmp->rate = htonl (mm->sg_rate);
+		  clib_memcpy_fast (rmp->target, &mm->sg_target, sizeof (mm->sg_target));
+		  rmp->provision_port = htons (mm->provision_port);
+		  rmp->n_workers = htonl (mm->sg_n_share);
+		  rmp->cookie_key_ready = mm->cookie_key_ready;
+		  for (int c = 0; c < MESHGUARD_SG_N_COUNTERS; c++)
+		    rmp->counters[c] = clib_host_to_net_u64 (meshguard_sg_counter (c));
+		  rmp->peers = htonl (mm->sg_n_peers);
+		  rmp->verified = htonl (mm->sg_n_verified);
+		}));
+}
+
 #include <meshguard/meshguard.api.c>
 
 static clib_error_t *

@@ -17,6 +17,26 @@
  *     3. Rate Limiter (on/off): a source over its packets per second is
  *        dropped and blocked for a while. UDP to the WireGuard port or the
  *        WERP relay port is tunnel data and is not counted.
+ *     4. SYN Guard (on/off): xdp_fw's stage 4 — see below.
+ *   meshguard-ip4-out:   ip4-output of the same ports: learns SYN Guard's
+ *                        connected peers from the handshakes the box sends.
+ *
+ * SYN Guard guards the provision port of the WireGuard endpoint address
+ * (sg_target), the one TCP service clients reach before they have a
+ * tunnel. Each worker has a SYN bucket refilled at its share of the
+ * box-wide rate (sg_rate / sg_n_share, the workers polling the ports' rx
+ * queues, from virtserver); a SYN with no token left engages that worker's
+ * guard for MESHGUARD_SG_HOLD_SECS, refreshed while still over. While
+ * engaged, a SYN passes from a connected peer (sg_peers) or a verified
+ * source (sg_verified); any other gets the SYN Reset Challenge: a SYN-ACK
+ * whose ack is a cookie placed behind the client's ISN, sent back out the
+ * port. The client's RST carrying it verifies the source; any other RST
+ * goes on to the box. The cookie is SipHash-2-4 of the 4-tuple and a time
+ * slot under a random key: nothing is stored per challenged SYN. Why the
+ * placement, why an unmatched RST is passed on, and why the peers are
+ * learned from the box's own handshakes only: xdp_fw.c's
+ * syn_guard_config_map and syn_peer_map. A peer is an address the box sent
+ * a handshake initiation or response to in the last MESHGUARD_SG_PEER_SECS.
  *
  * The token buckets are kept per worker, each worker giving a source the
  * whole rate: a source whose packets all reach one worker is limited
@@ -54,7 +74,47 @@
 #define MESHGUARD_DEFAULT_WG_BLOCK_SECS 60
 #define MESHGUARD_DEFAULT_WERP_PORT	51822
 
-#define MESHGUARD_WG_MSG_INIT 1 /* WireGuard handshake initiation */
+#define MESHGUARD_WG_MSG_INIT	  1 /* WireGuard handshake initiation */
+#define MESHGUARD_WG_MSG_RESPONSE 2 /* WireGuard handshake response */
+
+/* SYN Guard (xdp_fw.c's SYN Guard values). */
+#define MESHGUARD_DEFAULT_PROVISION_PORT 51820
+#define MESHGUARD_SG_BURST_MS		 200
+#define MESHGUARD_SG_HOLD_SECS		 5.0
+#define MESHGUARD_SG_VERIFIED_SECS	 300
+#define MESHGUARD_SG_PEER_SECS		 180
+#define MESHGUARD_SG_COOKIE_SLOT_SECS	 8
+#define MESHGUARD_SG_MAX_VERIFIED	 65536
+#define MESHGUARD_SG_MAX_PEERS		 16384
+#define MESHGUARD_SG_COOKIE_FLIP	 0x80000000u
+
+/* SYN Guard counters, per worker: xdp_fw's SG_*. */
+#define foreach_meshguard_sg_counter                                          \
+  _ (PASSED, "passed (not engaged)")                                          \
+  _ (PASSED_PEER, "passed: connected peer")                                   \
+  _ (PASSED_VERIFIED, "passed: verified source")                              \
+  _ (CHALLENGED, "challenged")                                                \
+  _ (VERIFIED, "verified (challenge answered)")                               \
+  _ (RST_UNMATCHED, "RST matching no challenge (passed on)")                  \
+  _ (DROPPED, "from a source that cannot answer")
+
+typedef enum
+{
+#define _(sym, str) MESHGUARD_SG_##sym,
+  foreach_meshguard_sg_counter
+#undef _
+    MESHGUARD_SG_N_COUNTERS,
+} meshguard_sg_counter_t;
+
+/* One worker's SYN bucket and guard. */
+typedef struct
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  f64 tokens;
+  f64 last;  /* vlib_time_now */
+  f64 until; /* engaged until */
+  u64 engaged;
+} meshguard_sg_state_t;
 
 /* The counters, per worker: xdp_fw's stats and wg_stats. A packet the
  * handshake protection drops counts in RATE_LIMITED or BLOCKED as well as
@@ -123,6 +183,32 @@ typedef struct
   /* counters[thread][counter] */
   u64 (*counters)[MESHGUARD_N_COUNTERS];
 
+  /* SYN Guard settings: the box-wide SYN rate (0 = off), the address and
+   * port guarded, and each worker's share of the rate. */
+  u32 sg_rate;
+  u32 sg_target; /* network byte order; 0 = off */
+  u16 provision_port;
+  u32 sg_n_share;
+  f64 sg_cpu_rate;
+  f64 sg_cpu_burst;
+
+  /* sg_state[thread]; sg_counters[thread][counter]. */
+  meshguard_sg_state_t *sg_state;
+  u64 (*sg_counters)[MESHGUARD_SG_N_COUNTERS];
+
+  /* The cookie key, random at every start (0 = not set: nothing is
+   * challenged). */
+  u64 cookie_key[2];
+  u8 cookie_key_ready;
+
+  /* Verified sources (src -> until) and connected peers (address -> last
+   * handshake sent), whole seconds of vlib_time_now. Workers add rows; the
+   * sweeper removes old ones and counts the rest. */
+  clib_bihash_8_8_t sg_verified;
+  clib_bihash_8_8_t sg_peers;
+  u32 sg_n_verified;
+  u32 sg_n_peers;
+
   u16 msg_id_base;
   vlib_main_t *vlib_main;
   vnet_main_t *vnet_main;
@@ -132,10 +218,14 @@ extern meshguard_main_t meshguard_main;
 
 extern vlib_node_registration_t meshguard_ip4_in_node;
 extern vlib_node_registration_t meshguard_ip4_count_node;
+extern vlib_node_registration_t meshguard_ip4_out_node;
 
 int meshguard_enable_disable (u32 sw_if_index, int enable);
 void meshguard_flush (meshguard_block_t which);
 u64 meshguard_counter (meshguard_counter_t c);
+u64 meshguard_sg_counter (meshguard_sg_counter_t c);
+void meshguard_sg_apply (void);
+int meshguard_sg_active (u64 *engaged);
 
 static_always_inline u32
 meshguard_slot (u32 src)

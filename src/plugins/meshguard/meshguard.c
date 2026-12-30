@@ -10,6 +10,7 @@
 #include <vnet/feature/feature.h>
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
+#include <sys/random.h>
 #include <meshguard/meshguard.h>
 
 meshguard_main_t meshguard_main;
@@ -51,6 +52,40 @@ meshguard_init (vlib_main_t *vm)
 			  MESHGUARD_MEMORY (MESHGUARD_MAX_BLOCKED));
 
   vec_validate_aligned (mm->counters, n_threads - 1, CLIB_CACHE_LINE_BYTES);
+
+  /* SYN Guard: off; its rate is split over every worker until virtserver
+   * sets the share (the strict side). */
+  mm->provision_port = MESHGUARD_DEFAULT_PROVISION_PORT;
+  mm->sg_n_share = clib_max (vlib_num_workers (), 1);
+  vec_validate_aligned (mm->sg_state, n_threads - 1, CLIB_CACHE_LINE_BYTES);
+  vec_validate_aligned (mm->sg_counters, n_threads - 1, CLIB_CACHE_LINE_BYTES);
+  clib_bihash_init_8_8 (&mm->sg_verified, "syn guard verified",
+			MESHGUARD_BUCKETS (MESHGUARD_SG_MAX_VERIFIED),
+			MESHGUARD_MEMORY (MESHGUARD_SG_MAX_VERIFIED));
+  clib_bihash_init_8_8 (&mm->sg_peers, "syn guard peers", MESHGUARD_BUCKETS (MESHGUARD_SG_MAX_PEERS),
+			MESHGUARD_MEMORY (MESHGUARD_SG_MAX_PEERS));
+
+  /* The cookie key: a fresh secret every start, never shown. Challenges of
+   * a previous run just fail their RST check and are made again. */
+  {
+    u8 *k = (u8 *) mm->cookie_key;
+    size_t got = 0;
+    while (got < sizeof (mm->cookie_key))
+      {
+	ssize_t n = getrandom (k + got, sizeof (mm->cookie_key) - got, 0);
+	if (n < 0)
+	  {
+	    if (errno == EINTR)
+	      continue;
+	    break;
+	  }
+	got += (size_t) n;
+      }
+    mm->cookie_key_ready =
+      got == sizeof (mm->cookie_key) && (mm->cookie_key[0] | mm->cookie_key[1]) != 0;
+    if (!mm->cookie_key_ready)
+      clib_warning ("meshguard: SYN Guard cookie key not set: no SYN will be challenged");
+  }
   return 0;
 }
 
@@ -72,6 +107,57 @@ meshguard_counter (meshguard_counter_t c)
   vec_foreach_index (t, mm->counters)
     n += mm->counters[t][c];
   return n;
+}
+
+/* ---- SYN Guard ------------------------------------------------------------------ */
+
+u64
+meshguard_sg_counter (meshguard_sg_counter_t c)
+{
+  meshguard_main_t *mm = &meshguard_main;
+  u64 n = 0;
+  u32 t;
+  vec_foreach_index (t, mm->sg_counters)
+    n += mm->sg_counters[t][c];
+  return n;
+}
+
+/* meshguard_sg_apply splits the SYN rate over sg_n_share workers. Run with
+ * the workers stopped (the API handlers); the rate is written last when
+ * the guard is turned on and first when it is turned off, as the workers
+ * test it. */
+void
+meshguard_sg_apply (void)
+{
+  meshguard_main_t *mm = &meshguard_main;
+  u32 n = clib_max (mm->sg_n_share, 1);
+  if (!mm->sg_rate || !mm->sg_target)
+    {
+      mm->sg_cpu_rate = 0;
+      return;
+    }
+  f64 burst = (f64) mm->sg_rate * MESHGUARD_SG_BURST_MS / 1000.0;
+  mm->sg_cpu_burst = clib_max (burst / n, 1.0);
+  mm->sg_cpu_rate = clib_max ((f64) mm->sg_rate / n, 1.0);
+}
+
+/* meshguard_sg_active: whether any worker's guard is engaged; engaged sums
+ * the times they engaged it. */
+int
+meshguard_sg_active (u64 *engaged)
+{
+  meshguard_main_t *mm = &meshguard_main;
+  f64 now = vlib_time_now (mm->vlib_main);
+  int active = 0;
+  u32 t;
+  *engaged = 0;
+  vec_foreach_index (t, mm->sg_state)
+    {
+      if (mm->sg_state[t].until > now)
+	active = 1;
+      *engaged += mm->sg_state[t].engaged;
+    }
+  return active;
 }
 
 /* ---- blocked sources ----------------------------------------------------------- */
@@ -116,15 +202,33 @@ meshguard_flush (meshguard_block_t which)
   meshguard_sweep (which, ~0);
 }
 
+/* meshguard_sweep_table removes the rows whose value is cutoff or less and
+ * returns how many are left. */
+static u32
+meshguard_sweep_table (clib_bihash_8_8_t *h, u32 cutoff)
+{
+  meshguard_sweep_t s = { .now = cutoff };
+  u32 i;
+  clib_bihash_foreach_key_value_pair_8_8 (h, meshguard_collect, &s);
+  vec_foreach_index (i, s.rows)
+    clib_bihash_add_del_8_8 (h, &s.rows[i], 0);
+  vec_free (s.rows);
+  return s.kept;
+}
+
 static uword
 meshguard_sweeper (vlib_main_t *vm, vlib_node_runtime_t *rt, vlib_frame_t *f)
 {
+  meshguard_main_t *mm = &meshguard_main;
   while (1)
     {
       vlib_process_suspend (vm, MESHGUARD_SWEEP_INTERVAL);
       u32 now = (u32) vlib_time_now (vm);
       for (int b = 0; b < MESHGUARD_N_BLOCKS; b++)
 	meshguard_sweep (b, now);
+      mm->sg_n_verified = meshguard_sweep_table (&mm->sg_verified, now);
+      mm->sg_n_peers = meshguard_sweep_table (
+	&mm->sg_peers, now > MESHGUARD_SG_PEER_SECS ? now - MESHGUARD_SG_PEER_SECS : 0);
     }
   return 0;
 }
@@ -154,6 +258,7 @@ meshguard_enable_disable (u32 sw_if_index, int enable)
 
   vnet_feature_enable_disable ("ip4-unicast", "meshguard-ip4-count", sw_if_index, enable, 0, 0);
   vnet_feature_enable_disable ("ip4-unicast", "meshguard-ip4-in", sw_if_index, enable, 0, 0);
+  vnet_feature_enable_disable ("ip4-output", "meshguard-ip4-out", sw_if_index, enable, 0, 0);
   if (enable)
     vec_add1 (mm->sw_if_indexes, sw_if_index);
   else
@@ -203,6 +308,25 @@ show_meshguard_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_co
     vlib_cli_output (vm, "blocked by %s: %u", meshguard_block_names[b], mm->n_blocked[b]);
   for (int c = 0; c < MESHGUARD_N_COUNTERS; c++)
     vlib_cli_output (vm, "  %-40s %llu", names[c], meshguard_counter (c));
+
+  static char *sg_names[MESHGUARD_SG_N_COUNTERS] = {
+#define _(sym, str) str,
+    foreach_meshguard_sg_counter
+#undef _
+  };
+  u64 engaged;
+  int active = meshguard_sg_active (&engaged);
+  if (mm->sg_cpu_rate > 0)
+    vlib_cli_output (vm, "SYN Guard: on  %u SYN/s to %U:%u over %u worker%s, %s, engaged %llu time%s",
+		     mm->sg_rate, format_ip4_address, &mm->sg_target, mm->provision_port,
+		     mm->sg_n_share, mm->sg_n_share == 1 ? "" : "s", active ? "active" : "idle",
+		     engaged, engaged == 1 ? "" : "s");
+  else
+    vlib_cli_output (vm, "SYN Guard: off");
+  vlib_cli_output (vm, "  connected peers %u, verified sources %u%s", mm->sg_n_peers,
+		   mm->sg_n_verified, mm->cookie_key_ready ? "" : " (no cookie key)");
+  for (int c = 0; c < MESHGUARD_SG_N_COUNTERS; c++)
+    vlib_cli_output (vm, "  %-40s %llu", sg_names[c], meshguard_sg_counter (c));
   return 0;
 }
 
