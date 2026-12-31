@@ -8,7 +8,7 @@
  * byte order as usual for this API.
  */
 
-option version = "1.1.0";
+option version = "1.2.0";
 import "vnet/interface_types.api";
 import "vnet/ip/ip_types.api";
 
@@ -73,13 +73,15 @@ define meshguard_get_status_reply {
   u64 counters[7];
 };
 
-/** \brief The blocked sources.
+/** \brief The blocked sources, at most max of them (0: all). The table
+    walk stops there, so a page of them does not hold the workers long.
     @param which - 0: by the rate limiter, 1: by the handshake protection
 */
 define meshguard_blocked_dump {
   u32 client_index;
   u32 context;
   u8 which;
+  u32 max;
 };
 
 /** \brief A blocked source and the seconds it stays blocked. */
@@ -88,6 +90,39 @@ define meshguard_blocked_details {
   u8 which;
   vl_api_ip4_address_t src;
   u32 remaining_secs;
+};
+
+/** \brief A new block: the source, why (0: the rate limiter, 1: the
+    handshake protection) and the seconds it was blocked for. */
+typedef meshguard_block_event {
+  u64 seq;
+  u8 which;
+  vl_api_ip4_address_t src;
+  u32 block_secs;
+};
+
+/** \brief The new blocks after the sequence number since.
+    @param since - the last sequence number seen; 0 for every one kept
+*/
+define meshguard_blocked_events {
+  u32 client_index;
+  u32 context;
+  u64 since;
+};
+
+/** \brief The new blocks kept after since, oldest first.
+    @param last - the last sequence number given; below since when VPP
+           started again (all of its blocks are then after 0)
+    @param lost - new blocks after since no longer kept (the ring is
+           MESHGUARD_EVENTS long)
+*/
+define meshguard_blocked_events_reply {
+  u32 context;
+  i32 retval;
+  u64 last;
+  u32 lost;
+  u32 count;
+  vl_api_meshguard_block_event_t blocks[count];
 };
 
 /** \brief Unblock every source.

@@ -116,9 +116,23 @@ meshguard_is_blocked (meshguard_main_t *mm, meshguard_block_t which, u32 src, u3
 	 until > now;
 }
 
+/* meshguard_event puts a new block in the ring (meshguard.h). */
+static_always_inline void
+meshguard_event (meshguard_main_t *mm, meshguard_block_t which, u32 src, u32 secs)
+{
+  u64 seq = clib_atomic_add_fetch (&mm->event_seq, 1);
+  meshguard_event_t *e = &mm->events[seq & (MESHGUARD_EVENTS - 1)];
+  e->seq = 0; /* being written */
+  e->src = src;
+  e->secs = secs;
+  e->which = which;
+  clib_atomic_store_rel_n (&e->seq, seq);
+}
+
 /* meshguard_block blocks src until secs from now. A full table takes no new
  * source (the packet is dropped all the same). n_blocked is set right by the
- * sweeper, so two workers adding one source at once do no harm. */
+ * sweeper, so two workers adding one source at once do no harm. A source
+ * not blocked now (none, or an ended block not swept yet) is a new block. */
 static_always_inline void
 meshguard_block (meshguard_main_t *mm, meshguard_block_t which, u32 src, u32 now, u32 secs)
 {
@@ -127,8 +141,12 @@ meshguard_block (meshguard_main_t *mm, meshguard_block_t which, u32 src, u32 now
   if (!exists && mm->n_blocked[which] >= MESHGUARD_MAX_BLOCKED)
     return;
   clib_bihash_kv_8_8_t kv = { .key = src, .value = now + secs };
-  if (clib_bihash_add_del_8_8 (&mm->blocked[which], &kv, 1) == 0 && !exists)
+  if (clib_bihash_add_del_8_8 (&mm->blocked[which], &kv, 1) != 0)
+    return;
+  if (!exists)
     clib_atomic_fetch_add (&mm->n_blocked[which], 1);
+  if (!exists || until <= now)
+    meshguard_event (mm, which, src, secs);
 }
 
 /* ---- SYN Guard (stage 4) -------------------------------------------------- */
@@ -387,17 +405,18 @@ meshguard_judge (vlib_main_t *vm, meshguard_main_t *mm, u64 *counters, vlib_buff
       return MESHGUARD_ACT_BLOCKED;
     }
 
-  /* 2. WireGuard Handshake Protection. */
+  /* 2. WireGuard Handshake Protection: initiations only, not from a
+   * connected peer (meshguard.h). */
   if (mm->wg_enabled && udp && dport == mm->wg_port)
     {
-      if (meshguard_is_blocked (mm, MESHGUARD_BLOCK_HANDSHAKE, src, now_s))
+      if (is_init && !meshguard_is_peer (mm, src, now_s))
 	{
-	  counters[MESHGUARD_WG_BLOCKED]++;
-	  counters[MESHGUARD_BLOCKED]++;
-	  return MESHGUARD_ACT_HANDSHAKE_BLOCKED;
-	}
-      if (is_init)
-	{
+	  if (meshguard_is_blocked (mm, MESHGUARD_BLOCK_HANDSHAKE, src, now_s))
+	    {
+	      counters[MESHGUARD_WG_BLOCKED]++;
+	      counters[MESHGUARD_BLOCKED]++;
+	      return MESHGUARD_ACT_HANDSHAKE_BLOCKED;
+	    }
 	  f64 rate = mm->wg_rate_pps;
 	  meshguard_bucket_t *bk = &mm->wg_buckets[thread][meshguard_slot (src)];
 	  if (!meshguard_take (bk, src, now, rate, rate * 2, rate - 1))

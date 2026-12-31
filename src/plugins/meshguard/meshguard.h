@@ -13,7 +13,12 @@
  *     1. a source blocked by the rate limiter is dropped;
  *     2. WireGuard Handshake Protection (on/off): a handshake initiation
  *        from a source over its handshakes per second is dropped and the
- *        source is blocked from the WireGuard port for a while;
+ *        source's initiations are blocked for a while. Only initiations:
+ *        tunnel data needs the keys, so dropping it protects nothing, and a
+ *        sender could block a client by sending initiations under its
+ *        address. A connected peer (sg_peers, below) is not limited: after
+ *        a restart all the devices behind one NAT address handshake at
+ *        once, and the first that passes makes the address a peer;
  *     3. Rate Limiter (on/off): a source over its packets per second is
  *        dropped and blocked for a while. UDP to the WireGuard port or the
  *        WERP relay port is tunnel data and is not counted.
@@ -48,6 +53,10 @@
  * forgets an old source the same way when it is full). The blocked sources
  * are shared by every worker. The settings are changed only by the API
  * (meshguard_api.c), whose handlers run with the workers stopped.
+ *
+ * Every new block also goes into a ring (events, MESHGUARD_EVENTS long)
+ * with a sequence number, for virtserver's Security Events: it reads what
+ * came after the last number it saw, not the whole block tables.
  */
 
 #ifndef __included_meshguard_h__
@@ -64,6 +73,8 @@
 #define MESHGUARD_MAX_BLOCKED	 65536
 #define MESHGUARD_MAX_INTERFACES 32
 #define MESHGUARD_SWEEP_INTERVAL 10.0
+/* The ring of new blocks: a power of two. */
+#define MESHGUARD_EVENTS 1024
 
 /* Defaults when virtserver sent nothing (xdp_fw.c DEFAULT_*). */
 #define MESHGUARD_DEFAULT_RATE_PPS	500000
@@ -144,6 +155,16 @@ typedef enum
   MESHGUARD_N_BLOCKS,
 } meshguard_block_t;
 
+/* A new block in the ring. seq is written last: a slot whose seq is not
+ * the one looked for is being written or was written over. */
+typedef struct
+{
+  u64 seq;
+  u32 src;   /* network byte order */
+  u32 secs; /* blocked for */
+  u8 which; /* meshguard_block_t */
+} meshguard_event_t;
+
 /* One source's token bucket. src 0 is a free slot. */
 typedef struct
 {
@@ -179,6 +200,10 @@ typedef struct
    * concurrent writers); the main thread's sweeper removes expired ones. */
   clib_bihash_8_8_t blocked[MESHGUARD_N_BLOCKS];
   volatile u32 n_blocked[MESHGUARD_N_BLOCKS];
+
+  /* The ring of new blocks and the last sequence number given (0: none). */
+  meshguard_event_t events[MESHGUARD_EVENTS];
+  volatile u64 event_seq;
 
   /* counters[thread][counter] */
   u64 (*counters)[MESHGUARD_N_COUNTERS];
@@ -232,6 +257,16 @@ meshguard_slot (u32 src)
 {
   /* Fibonacci hashing of the address. */
   return (u32) ((src * 2654435769u) >> 16) & (MESHGUARD_SOURCES - 1);
+}
+
+/* meshguard_is_peer: src is a connected peer, one the box sent a
+ * handshake to in the last MESHGUARD_SG_PEER_SECS (meshguard-ip4-out). */
+static_always_inline int
+meshguard_is_peer (meshguard_main_t *mm, u32 src, u32 now_s)
+{
+  clib_bihash_kv_8_8_t kv = { .key = src }, out;
+  return !clib_bihash_search_8_8 (&mm->sg_peers, &kv, &out) &&
+	 now_s - (u32) out.value < MESHGUARD_SG_PEER_SECS;
 }
 
 static_always_inline int

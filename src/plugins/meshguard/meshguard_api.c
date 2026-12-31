@@ -85,12 +85,22 @@ vl_api_meshguard_get_status_t_handler (vl_api_meshguard_get_status_t *mp)
 		}));
 }
 
+typedef struct
+{
+  clib_bihash_kv_8_8_t *rows;
+  u32 now;
+  u32 max; /* 0: all */
+} meshguard_collect_t;
+
+/* meshguard_collect_blocked keeps the blocks that have not ended (an ended
+ * one waits for the sweeper), up to max. */
 static int
 meshguard_collect_blocked (clib_bihash_kv_8_8_t *kv, void *arg)
 {
-  clib_bihash_kv_8_8_t **rows = arg;
-  vec_add1 (*rows, *kv);
-  return BIHASH_WALK_CONTINUE;
+  meshguard_collect_t *c = arg;
+  if ((u32) kv->value > c->now)
+    vec_add1 (c->rows, *kv);
+  return c->max && vec_len (c->rows) >= c->max ? BIHASH_WALK_STOP : BIHASH_WALK_CONTINUE;
 }
 
 static void
@@ -99,27 +109,64 @@ vl_api_meshguard_blocked_dump_t_handler (vl_api_meshguard_blocked_dump_t *mp)
   meshguard_main_t *mm = &meshguard_main;
   vl_api_meshguard_blocked_details_t *rmp;
   vl_api_registration_t *reg = vl_api_client_index_to_registration (mp->client_index);
-  clib_bihash_kv_8_8_t *rows = 0, *kv;
-  u32 now = (u32) vlib_time_now (mm->vlib_main);
+  meshguard_collect_t c = { .now = (u32) vlib_time_now (mm->vlib_main), .max = ntohl (mp->max) };
+  clib_bihash_kv_8_8_t *kv;
   u8 which = mp->which;
   u32 context = mp->context;
 
   if (!reg || which >= MESHGUARD_N_BLOCKS)
     return;
-  clib_bihash_foreach_key_value_pair_8_8 (&mm->blocked[which], meshguard_collect_blocked, &rows);
-  vec_foreach (kv, rows)
+  clib_bihash_foreach_key_value_pair_8_8 (&mm->blocked[which], meshguard_collect_blocked, &c);
+  vec_foreach (kv, c.rows)
     {
-      u32 until = (u32) kv->value;
-      if (until <= now)
-	continue; /* ended, not swept yet */
       REPLY_MACRO_DETAILS4 (VL_API_MESHGUARD_BLOCKED_DETAILS, reg, context, ({
 			      u32 src = (u32) kv->key;
 			      rmp->which = which;
 			      clib_memcpy_fast (rmp->src, &src, sizeof (src));
-			      rmp->remaining_secs = htonl (until - now);
+			      rmp->remaining_secs = htonl ((u32) kv->value - c.now);
 			    }));
     }
-  vec_free (rows);
+  vec_free (c.rows);
+}
+
+/* The new blocks after since (meshguard.h). The workers are stopped, so
+ * every slot holds what its seq says. */
+static void
+vl_api_meshguard_blocked_events_t_handler (vl_api_meshguard_blocked_events_t *mp)
+{
+  meshguard_main_t *mm = &meshguard_main;
+  vl_api_meshguard_blocked_events_reply_t *rmp;
+  int rv = 0;
+  u64 last = mm->event_seq, since = clib_net_to_host_u64 (mp->since);
+
+  if (since > last)
+    since = 0; /* VPP started again since then */
+  u64 first = since + 1;
+  u32 lost = 0;
+  if (last >= MESHGUARD_EVENTS && first <= last - MESHGUARD_EVENTS)
+    {
+      lost = (u32) clib_min (last - MESHGUARD_EVENTS + 1 - first, (u64) ~0U);
+      first = last - MESHGUARD_EVENTS + 1;
+    }
+  u32 n = last >= first ? (u32) (last - first + 1) : 0;
+
+  REPLY_MACRO3 (VL_API_MESHGUARD_BLOCKED_EVENTS_REPLY, n * sizeof (rmp->blocks[0]), ({
+		  u32 k = 0;
+		  for (u64 seq = first; seq <= last; seq++)
+		    {
+		      meshguard_event_t *e = &mm->events[seq & (MESHGUARD_EVENTS - 1)];
+		      if (e->seq != seq)
+			continue;
+		      vl_api_meshguard_block_event_t *o = &rmp->blocks[k++];
+		      o->seq = clib_host_to_net_u64 (seq);
+		      o->which = e->which;
+		      clib_memcpy_fast (o->src, &e->src, sizeof (e->src));
+		      o->block_secs = htonl (e->secs);
+		    }
+		  rmp->last = clib_host_to_net_u64 (last);
+		  rmp->lost = htonl (lost + (n - k));
+		  rmp->count = htonl (k);
+		}));
 }
 
 static void

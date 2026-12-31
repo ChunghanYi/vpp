@@ -306,6 +306,7 @@ show_meshguard_command_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_co
   vlib_cli_output (vm, "WERP relay port: %u (not counted)", mm->werp_port);
   for (int b = 0; b < MESHGUARD_N_BLOCKS; b++)
     vlib_cli_output (vm, "blocked by %s: %u", meshguard_block_names[b], mm->n_blocked[b]);
+  vlib_cli_output (vm, "new blocks so far: %llu", mm->event_seq);
   for (int c = 0; c < MESHGUARD_N_COUNTERS; c++)
     vlib_cli_output (vm, "  %-40s %llu", names[c], meshguard_counter (c));
 
